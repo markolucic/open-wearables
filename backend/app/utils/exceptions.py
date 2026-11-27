@@ -74,6 +74,20 @@ class InvalidInputError(AppError):
     status_code = status.HTTP_400_BAD_REQUEST
 
 
+class OAuthCallbackRepeatedError(InvalidInputError):
+    """A repeat of an OAuth callback whose state an earlier request already used.
+
+    Some browsers open the provider's redirect twice at once. ``error`` is how the first request
+    ended (``None``: it connected the user), so the repeat can send the user to the same place.
+    """
+
+    def __init__(self, user_id: UUID, redirect_uri: str | None, error: str | None) -> None:
+        super().__init__("Invalid or expired state parameter")
+        self.user_id = user_id
+        self.redirect_uri = redirect_uri
+        self.error = error
+
+
 class AuthenticationError(AppError):
     status_code = status.HTTP_401_UNAUTHORIZED
     headers = {"WWW-Authenticate": "Bearer"}

@@ -1,21 +1,25 @@
 """Tests for the OAuth redirect_uri allowlist, authorize auth and callback redirects."""
 
+import threading
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.schemas.model_crud.credentials import OAuthState
-from app.utils.exceptions import InvalidInputError
+from app.services.providers.factory import ProviderFactory
+from app.utils.exceptions import InvalidInputError, OAuthCallbackRepeatedError
 from app.utils.security import create_access_token
 from tests.factories import ApiKeyFactory, DeveloperFactory, UserFactory
 from tests.utils import api_key_headers, developer_auth_headers
 
 APP_CALLBACK = "openwearables://oauth/callback"
+BASE_OAUTH = "app.services.providers.templates.base_oauth"
 
 
 def authorize(
@@ -146,3 +150,86 @@ class TestCallbackRedirects:
 
         assert response.status_code == 303
         assert response.headers["location"].startswith("/api/v1/oauth/error?message=")
+
+
+class TestRepeatedCallback:
+    """Some browsers open the provider's redirect twice at once: the repeat ends where the first did."""
+
+    def _start(self, client: TestClient) -> str:
+        return authorize(client, APP_CALLBACK).json()["state"]
+
+    def _callback(self, client: TestClient, state: str) -> Response:
+        return client.get("/api/v1/oauth/garmin/callback", params={"state": state, "code": "c"}, follow_redirects=False)
+
+    def test_repeat_of_a_successful_callback_returns_success_without_a_second_sync(
+        self, client: TestClient, db: Session
+    ) -> None:
+        state = self._start(client)
+
+        with (
+            patch(f"{BASE_OAUTH}.BaseOAuthTemplate._complete_callback", autospec=True) as complete,
+            patch("app.api.routes.v1.oauth.start_garmin_full_backfill.delay", autospec=True) as backfill,
+        ):
+            first = self._callback(client, state)
+            repeat = self._callback(client, state)
+
+        assert first.headers["location"] == f"{APP_CALLBACK}?provider=garmin&status=success"
+        assert repeat.status_code == 303
+        assert repeat.headers["location"] == first.headers["location"]
+        complete.assert_called_once()
+        backfill.assert_called_once()
+
+    def test_repeat_of_a_failed_callback_returns_the_same_error(self, client: TestClient, db: Session) -> None:
+        state = self._start(client)
+
+        with patch(
+            f"{BASE_OAUTH}.BaseOAuthTemplate._complete_callback",
+            autospec=True,
+            side_effect=InvalidInputError("Token exchange failed"),
+        ) as complete:
+            first = self._callback(client, state)
+            repeat = self._callback(client, state)
+
+        query = parse_qs(urlsplit(repeat.headers["location"]).query)
+        assert repeat.headers["location"] == first.headers["location"]
+        assert query["status"] == ["error"]
+        assert query["message"] == ["Token exchange failed"]
+        complete.assert_called_once()
+
+    def test_repeat_waits_for_the_first_callback_to_finish(self, client: TestClient, db: Session) -> None:
+        state = self._start(client)
+        oauth = ProviderFactory().get_provider("garmin").oauth
+        assert oauth
+        oauth._validate_state(state)  # the first callback took the state and is still exchanging the code
+        threading.Timer(0.3, oauth._record_callback_result, (state, None)).start()
+
+        repeat = self._callback(client, state)
+
+        assert repeat.headers["location"] == f"{APP_CALLBACK}?provider=garmin&status=success"
+
+    def test_repeat_gives_up_when_the_first_callback_never_finishes(self, client: TestClient, db: Session) -> None:
+        state = self._start(client)
+        oauth = ProviderFactory().get_provider("garmin").oauth
+        assert oauth
+        oauth._validate_state(state)
+
+        with patch(f"{BASE_OAUTH}.REPEATED_CALLBACK_WAIT_SECONDS", 0.2):
+            repeat = self._callback(client, state)
+
+        query = parse_qs(urlsplit(repeat.headers["location"]).query)
+        assert query["status"] == ["error"]
+        assert query["message"] == ["Authorization is still in progress"]
+
+    def test_a_state_is_taken_only_once(self, db: Session) -> None:
+        oauth = ProviderFactory().get_provider("garmin").oauth
+        assert oauth
+        _, state = oauth.get_authorization_url(uuid4(), APP_CALLBACK)
+
+        oauth._validate_state(state)
+        with (
+            patch(f"{BASE_OAUTH}.REPEATED_CALLBACK_WAIT_SECONDS", 0),
+            pytest.raises(OAuthCallbackRepeatedError) as repeat,
+        ):
+            oauth._validate_state(state)
+
+        assert repeat.value.redirect_uri == APP_CALLBACK

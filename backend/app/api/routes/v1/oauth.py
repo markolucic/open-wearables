@@ -22,7 +22,7 @@ from app.services.provider_settings_service import provider_settings_service
 from app.services.providers.base_strategy import BaseProviderStrategy
 from app.services.providers.factory import ProviderFactory
 from app.utils.auth import ConnectAuthDep
-from app.utils.exceptions import AppError, UnsupportedProviderError, unknown_provider
+from app.utils.exceptions import AppError, OAuthCallbackRepeatedError, UnsupportedProviderError, unknown_provider
 from app.utils.redirect_allowlist import is_allowed_redirect, with_result
 
 router = APIRouter()
@@ -42,6 +42,14 @@ def _error_redirect(return_to: str | None, provider: ProviderName, message: str)
         url = with_result(return_to, provider=provider.value, status="error", message=message)
         return RedirectResponse(url=url, status_code=303)
     return RedirectResponse(url=f"/api/v1/oauth/error?{urlencode({'message': message})}", status_code=303)
+
+
+def _success_redirect(return_to: str | None, provider: ProviderName, user_id: UUID) -> RedirectResponse:
+    """Back to the flow's redirect_uri, or to the success page when it had none."""
+    if return_to:
+        url = with_result(return_to, provider=provider.value, status="success")
+        return RedirectResponse(url=url, status_code=303)
+    return RedirectResponse(url=f"/api/v1/oauth/success?provider={provider.value}&user_id={user_id}", status_code=303)
 
 
 def get_oauth_strategy(provider: ProviderName) -> BaseProviderStrategy:
@@ -138,6 +146,11 @@ def oauth_callback(
 
     try:
         oauth_state = strategy.oauth.handle_callback(db, code, state)
+    except OAuthCallbackRepeatedError as exc:
+        # The browser opened the redirect twice: end where the first request did, without a second sync
+        if exc.error is not None:
+            return _error_redirect(exc.redirect_uri, provider_name, exc.error)
+        return _success_redirect(exc.redirect_uri, provider_name, exc.user_id)
     except AppError as exc:
         return _error_redirect(return_to, provider_name, exc.detail)
 
@@ -168,16 +181,8 @@ def oauth_callback(
                 is_historical=True,
             )
 
-    # If a specific redirect_uri was requested (e.g. by frontend or an app), redirect there
-    if oauth_state.redirect_uri:
-        url = with_result(oauth_state.redirect_uri, provider=provider_name.value, status="success")
-        return RedirectResponse(url=url, status_code=303)
-
-    # Otherwise, redirect to internal success page
-    return RedirectResponse(
-        url=f"/api/v1/oauth/success?provider={provider_name.value}&user_id={oauth_state.user_id}",
-        status_code=303,
-    )
+    # Back to the redirect_uri requested (e.g. by frontend or an app), or to the internal success page
+    return _success_redirect(oauth_state.redirect_uri, provider_name, oauth_state.user_id)
 
 
 @router.get("/success", tags=["System: OAuth"])

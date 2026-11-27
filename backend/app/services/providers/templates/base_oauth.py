@@ -1,6 +1,7 @@
 import hashlib
 import json
 import secrets
+import time
 from abc import ABC, abstractmethod
 from base64 import b64encode, urlsafe_b64encode
 from datetime import datetime, timedelta, timezone
@@ -26,7 +27,9 @@ from app.schemas.model_crud.credentials import (
 from app.schemas.model_crud.user_management import UserConnectionCreate
 from app.services.outgoing_webhooks.events import on_connection_created, on_connection_revoked
 from app.utils.exceptions import (
+    AppError,
     InvalidInputError,
+    OAuthCallbackRepeatedError,
     ProviderError,
     ReauthRequiredError,
     provider_error_from_response,
@@ -35,6 +38,18 @@ from app.utils.exceptions import (
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
+
+# Takes a state and keeps it as used in one step: of two callbacks with the same state, exactly one
+# exchanges the code, and the other finds the state used rather than unknown.
+TAKE_STATE_SCRIPT = """
+local value = redis.call('GETDEL', KEYS[1])
+if value then redis.call('SET', KEYS[2], value, 'EX', ARGV[1]) end
+return value
+"""
+
+# How long a repeated callback waits for the first one to finish (token exchange, saving the connection)
+REPEATED_CALLBACK_WAIT_SECONDS = 10.0
+REPEATED_CALLBACK_POLL_SECONDS = 0.1
 
 
 class BaseOAuthTemplate(ABC):
@@ -105,9 +120,22 @@ class BaseOAuthTemplate(ABC):
         return auth_url, state
 
     def handle_callback(self, db: DbSession, code: str, state: str) -> OAuthState:
-        """Handles the OAuth callback, exchanges code, and saves the connection."""
-        oauth_state, code_verifier = self._validate_state(state)
+        """Handles the OAuth callback, exchanges code, and saves the connection.
 
+        Raises OAuthCallbackRepeatedError, with how the first one ended, when an earlier callback
+        already used the state.
+        """
+        oauth_state, code_verifier = self._validate_state(state)
+        try:
+            self._complete_callback(db, code, oauth_state, code_verifier)
+        except Exception as e:
+            self._record_callback_result(state, e.detail if isinstance(e, AppError) else "Authorization failed")
+            raise
+        self._record_callback_result(state, None)
+        return oauth_state
+
+    def _complete_callback(self, db: DbSession, code: str, oauth_state: OAuthState, code_verifier: str | None) -> None:
+        """Exchanges the code and saves the connection for a state this callback took."""
         if oauth_state.provider != self.provider_name:
             logger.error(
                 "Provider mismatch in OAuth state",
@@ -130,8 +158,6 @@ class BaseOAuthTemplate(ABC):
             task="handle_callback",
             user_id=str(oauth_state.user_id),
         )
-
-        return oauth_state
 
     def refresh_access_token(
         self, db: DbSession, user_id: UUID, refresh_token: str, *, revoke_on_failure: bool = True
@@ -263,33 +289,59 @@ class BaseOAuthTemplate(ABC):
         state_data = self.redis_client.get(f"oauth_state:{state}")
         if not state_data:
             return None
-        state_dict = json.loads(state_data.decode("utf-8") if isinstance(state_data, bytes) else str(state_data))
-        state_dict.pop("code_verifier", None)
-        return OAuthState.model_validate(state_dict)
+        return self._parse_state(state_data)[0]
 
     def discard_state(self, state: str) -> None:
         """Drop a state the provider ended with an error; it can never complete."""
         self.redis_client.delete(f"oauth_state:{state}")
 
     def _validate_state(self, state: str) -> tuple[OAuthState, str | None]:
-        """Validates and consumes the OAuth state from Redis."""
-        redis_key = f"oauth_state:{state}"
-        state_data = self.redis_client.get(redis_key)
+        """Validates and consumes the OAuth state from Redis.
+
+        The state stays marked as used for its TTL: a second callback with it is a repeat of the
+        first (some browsers open the provider's redirect twice), not an invalid request.
+        """
+        used_key = f"oauth_state_used:{state}"
+        state_data = self.redis_client.eval(TAKE_STATE_SCRIPT, 2, f"oauth_state:{state}", used_key, self.state_ttl)
 
         if not state_data:
+            used = self.redis_client.get(used_key)
+            if used:
+                raise self._repeated_callback(state, self._parse_state(used)[0])
             raise InvalidInputError("Invalid or expired state parameter")
 
-        # Delete state immediately (one-time use)
-        self.redis_client.delete(redis_key)
+        # code_verifier will be None for non-PKCE providers
+        return self._parse_state(state_data)
 
+    @staticmethod
+    def _parse_state(state_data: str | bytes) -> tuple[OAuthState, str | None]:
+        """The stored state and its PKCE code verifier."""
         # Redis data can be str or bytes, ensure it's str
         state_data_str: str = state_data.decode("utf-8") if isinstance(state_data, bytes) else str(state_data)
         state_dict = json.loads(state_data_str)
         code_verifier = state_dict.pop("code_verifier", None)
-        oauth_state = OAuthState.model_validate(state_dict)
+        return OAuthState.model_validate(state_dict), code_verifier
 
-        # code_verifier will be None for non-PKCE providers
-        return oauth_state, code_verifier
+    def _record_callback_result(self, state: str, error: str | None) -> None:
+        """How the callback that took the state ended (error ``None``: connected), for a repeat of it."""
+        self.redis_client.setex(f"oauth_state_result:{state}", self.state_ttl, json.dumps({"error": error}))
+
+    def _repeated_callback(self, state: str, oauth_state: OAuthState) -> OAuthCallbackRepeatedError:
+        """Waits for the callback that took the state to finish and returns how it ended."""
+        result_key = f"oauth_state_result:{state}"
+        deadline = time.monotonic() + REPEATED_CALLBACK_WAIT_SECONDS
+        while (result := self.redis_client.get(result_key)) is None and time.monotonic() < deadline:
+            time.sleep(REPEATED_CALLBACK_POLL_SECONDS)
+
+        error = json.loads(result)["error"] if result is not None else "Authorization is still in progress"
+        logger.info(
+            "Repeated OAuth callback",
+            provider=self.provider_name,
+            task="handle_callback",
+            user_id=str(oauth_state.user_id),
+            first_succeeded=error is None,
+        )
+        return OAuthCallbackRepeatedError(oauth_state.user_id, oauth_state.redirect_uri, error)
 
     def _exchange_token(self, code: str, code_verifier: str | None) -> OAuthTokenResponse:
         """Exchanges authorization code for tokens."""

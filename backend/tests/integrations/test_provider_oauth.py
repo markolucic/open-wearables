@@ -4,8 +4,6 @@ Integration tests for OAuth provider flows.
 Tests complete OAuth authorization flows for Garmin, Polar, and Suunto providers.
 """
 
-from typing import Any
-
 import respx
 from fastapi.testclient import TestClient
 from pytest_mock import MockerFixture
@@ -127,30 +125,9 @@ class TestPolarOAuth:
         mocker.patch("app.integrations.celery.tasks.sync_vendor_data.delay", autospec=True)
         # Arrange
 
-        from app.integrations.redis_client import get_redis_client
         from app.services.providers.factory import ProviderFactory
 
         user = UserFactory()
-
-        # Create a simple in-memory store for Redis mock
-        redis_store: dict[str, Any] = {}
-
-        def mock_setex(key: str, ttl: int, value: str) -> bool:
-            redis_store[key] = value
-            return True
-
-        def mock_get(key: str) -> Any:
-            return redis_store.get(key)
-
-        def mock_delete(key: str) -> bool:
-            redis_store.pop(key, None)
-            return True
-
-        # Patch the redis client to use our in-memory store
-        redis_client = get_redis_client()
-        redis_client.setex = mock_setex
-        redis_client.get = mock_get
-        redis_client.delete = mock_delete
 
         factory = ProviderFactory()
         polar_strategy = factory.get_provider("polar")
